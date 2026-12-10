@@ -58,7 +58,7 @@ console.log("after Esc: locked:", await lockEl(), "| pause menu open:", await me
 await shot("d_esc_menu");
 // Continue
 const cont = await ev("(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.includes('تَابِعْ')); if(!b) return 'no continue'; const r=b.getBoundingClientRect(); return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});})()");
-{ const c = JSON.parse(cont); await mouse("mousePressed", c.x, c.y); await mouse("mouseReleased", c.x, c.y); }
+try { const c = JSON.parse(cont); await mouse("mousePressed", c.x, c.y); await mouse("mouseReleased", c.x, c.y); } catch (e) { console.log("continue button not present"); }
 await sleep(1200);
 console.log("continue:", cont, "| locked:", await lockEl(), "| pause menu open:", await menuOpen());
 await shot("e_continue");

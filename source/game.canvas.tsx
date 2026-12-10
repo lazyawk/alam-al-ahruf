@@ -192,6 +192,8 @@ const COURSES = [
   { words: 4, opts: 4, rise: 0.45, amp: 1.0, every: 1 },
 ];
 const STEP = 6.6;
+const RUN_MUL = 1.75; // ground speed while running (gallop when riding)
+const AIR_RUN_MUL = 1.0; // horizontal speed in the air while running (same as walking: parkour jumps stay landable)
 function makeCourse(k: number, seed: number): { words: number[]; plats: PSpec[]; rows: number } {
   const C = COURSES[k];
   const r = rng(seed);
@@ -1212,7 +1214,7 @@ class Sfx {
 
 /* ---------- the game ---------- */
 type Overlay = "intro" | "none" | "menu" | "celebrate" | "portal" | "courseWin";
-type Hud = { mode: "world" | "course"; wi: number; got: number; hint: boolean; practice: boolean; course: number; cw: number[]; rows: number; msg: string; mk: number };
+type Hud = { mode: "world" | "course"; wi: number; got: number; hint: boolean; practice: boolean; course: number; cw: number[]; rows: number; msg: string; mk: number; running: boolean; runBtn: boolean };
 type Cb = { save: (s: Save) => void; hud: (h: Partial<Hud>) => void; overlay: (o: Overlay, n: number) => void };
 type Api = {
   input: { jx: number; jy: number };
@@ -1233,6 +1235,9 @@ type Api = {
   look: (i: number) => void;
   thumbs: () => string[];
   perf: () => { ms: number; calls: number; frames: number };
+  setRun: (b: boolean) => void;
+  setJoyRun: (b: boolean) => void;
+  dbg: () => { x: number; z: number; y: number; run: boolean; ride: boolean; mute: boolean; mode: string };
 };
 type Coin = CoinSpec & { got: boolean; cool: number; shake: number };
 type Plat = PSpec & { cx: number; px: number; crumble: number; dead: boolean; fall: number };
@@ -1388,6 +1393,15 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   let t = 0;
   let paused = true;
   let jumpBuf = 0;
+  /* run / sprint */
+  let runToggle = false; // touch button or double-tap W
+  let wasMoving = false;
+  let joyRun = false; // joystick pushed past 90%
+  let runOn = false;
+  let runBtn = false;
+  let wTapT = -9;
+  let dustT = 0;
+  let dust: { x: number; y: number; z: number; vx: number; vz: number; life: number; max: number }[] = [];
   let inPortal = -1;
   let coins: Coin[] = [];
   let wi = 0;
@@ -1426,7 +1440,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     S.ts = Date.now();
     cb.save(cloneSave(S));
   };
-  const pushHud = () => cb.hud({ mode, wi, got, hint: wrong >= 2, practice, course: run ? run.k : 0, cw: run ? run.words : [], rows: run ? run.done : 0 });
+  const pushHud = () => cb.hud({ mode, wi, got, hint: wrong >= 2, practice, course: run ? run.k : 0, cw: run ? run.words : [], rows: run ? run.done : 0, running: runOn, runBtn });
   const toast = (msg: string) => cb.hud({ msg, mk: ++mk });
 
   function startQuest(q: number, g: number) {
@@ -1601,7 +1615,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     if (keys.has("ArrowUp") || keys.has("KeyW")) iy -= 1;
     if (keys.has("ArrowDown") || keys.has("KeyS")) iy += 1;
     if (keys.has("KeyQ")) camYaw += dt * 2;
-    if (keys.has("KeyE")) camYaw -= dt * 2;
+    if (keys.has("KeyC")) camYaw -= dt * 2;
     const il = Math.hypot(ix, iy);
     if (il > 1) {
       ix /= il;
@@ -1614,13 +1628,34 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     const mx = rx * ix - fx * iy;
     const mz = rz * ix - fz * iy;
     const mag = Math.hypot(mx, mz);
-    const spd = mode === "world" && S.ride ? 8.5 : 5.5;
-    if (mag > 0.08) {
+    const base = mode === "world" && S.ride ? 8.5 : 5.5;
+    const moving = mag > 0.08;
+    if (!moving && wasMoving) runToggle = false; // running stops when movement stops (a toggle pressed while standing stays armed)
+    wasMoving = moving;
+    const wantRun = moving && (runToggle || joyRun || keys.has("ShiftLeft") || keys.has("ShiftRight"));
+    const btnOn = runToggle || joyRun || keys.has("ShiftLeft") || keys.has("ShiftRight");
+    if (wantRun !== runOn || btnOn !== runBtn) {
+      runOn = wantRun;
+      runBtn = btnOn;
+      pushHud();
+    }
+    const grounded = mode === "world" ? py <= 0.02 : ground >= 0;
+    /* in the air a running jump is only ~12% longer, so parkour gaps stay landable */
+    const spd = base * (runOn ? (grounded ? RUN_MUL : AIR_RUN_MUL) : 1);
+    if (moving) {
       let d = Math.atan2(mx, mz) - yaw;
       while (d > Math.PI) d -= Math.PI * 2;
       while (d < -Math.PI) d += Math.PI * 2;
       yaw += d * Math.min(1, dt * 12);
-      walk += dt * 10 * mag;
+      walk += dt * (runOn ? 16 : 10) * mag;
+    }
+    /* dust puffs behind the feet while running on the ground */
+    dustT -= dt;
+    if (runOn && grounded && dustT <= 0 && dust.length < 10) {
+      dustT = 0.14;
+      const bx = px - Math.sin(yaw) * 0.45;
+      const bz = pz - Math.cos(yaw) * 0.45;
+      dust.push({ x: bx, y: py + 0.15, z: bz, vx: -Math.sin(yaw) * 0.8 + (Math.random() - 0.5), vz: -Math.cos(yaw) * 0.8 + (Math.random() - 0.5), life: 0.5, max: 0.5 });
     }
     moveAmt += ((mag > 0.08 ? 1 : 0) - moveAmt) * Math.min(1, dt * 10);
     px += (mx * spd + kx) * dt;
@@ -1768,9 +1803,9 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   const grow = (i: number): number => Math.max(0, Math.min(1, (t - ut[i]) / 1.1));
   const elastic = (g: number): number => (g <= 0 ? 0 : g >= 1 ? 1 : 1 - Math.cos(g * Math.PI * 2.5) * Math.pow(1 - g, 2));
 
-  function drawChar(x: number, y: number, z: number, ry: number, wk: number, amt: number, L: Look, cos: number[], sit = false) {
-    const B = Cm(T(x, y, z), Ry(ry));
-    const sw = Math.sin(wk) * 0.7 * amt;
+  function drawChar(x: number, y: number, z: number, ry: number, wk: number, amt: number, L: Look, cos: number[], sit = false, lean = 0) {
+    const B = Cm(T(x, y, z), Ry(ry), Rx(lean));
+    const sw = Math.sin(wk) * (lean > 0 ? 1.0 : 0.7) * amt;
     const P = (m: M4, c: V3, mesh: Mesh = BOX) => draw(mesh, mul(B, m), c);
     P(Cm(T(-0.22, 0.8, 0), sit ? Cm(Rz(-0.55), Rx(-0.6)) : Rx(sw), T(0, -0.4, 0), Sc(0.38, 0.8, 0.42)), L.pants);
     P(Cm(T(0.22, 0.8, 0), sit ? Cm(Rz(0.55), Rx(-0.6)) : Rx(-sw), T(0, -0.4, 0), Sc(0.38, 0.8, 0.42)), L.pants);
@@ -1824,7 +1859,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     draw(MESH[i], B, tint);
     if (i === 0) draw(PART.cover, Cm(B, T(-0.4, 0.18, 0), Rz(bookOpen * (Math.PI - 0.15))), tint);
     else if (i === 2) {
-      const sw = Math.sin(a) * 0.6 * amt;
+      const sw = Math.sin(a) * (runOn ? 0.95 : 0.6) * amt;
       const LEGS: [number, number, number][] = [[-0.3, 0.75, 1], [0.3, 0.75, -1], [-0.3, -0.75, -1], [0.3, -0.75, 1]];
       for (const [lx, lz, s] of LEGS) draw(PART.leg, Cm(B, T(lx, 1.0, lz), Rx(sw * s)), tint);
     } else if (i === 8) {
@@ -2028,10 +2063,10 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     }
     if (mode === "course" && run) for (const p of run.plats) if (p.kind === 3 && run.done >= p.row) drawFit(run.words[p.row / 4 - 1], p.cx - 2.3, p.y, p.z, 1.6, t * 0.8);
     if (mode === "world" && S.ride) {
-      const bob = Math.abs(Math.sin(walk)) * 0.08 * moveAmt;
+      const bob = Math.abs(Math.sin(walk)) * (runOn ? 0.14 : 0.08) * moveAmt;
       drawModel(2, place(px, py + bob, pz, yaw, 1, 1, 1), t, WHITE, walk, moveAmt);
       drawChar(px, py + 1.12 + bob, pz - 0.05 * Math.cos(yaw), yaw, walk, 0, PLAYER, S.cos, true);
-    } else drawChar(px, py, pz, yaw, walk, moveAmt, PLAYER, S.cos);
+    } else drawChar(px, py, pz, yaw, walk, moveAmt, PLAYER, S.cos, false, runOn ? 0.2 * moveAmt : 0);
 
     // soft shadows and coin glows (transparent, no depth write)
     gl.depthMask(false);
@@ -2039,6 +2074,17 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     if (mode === "world") {
       draw(DISK, place(1.8, 0.04, -3.2, 0, 0.9, 0.02, 0.9), [0, 0, 0], 0.22);
       for (const c of coins) if (!c.got) draw(DISK, place(c.x, 0.05, c.z, 0, 1.2, 0.02, 1.2), hx("#FFD23F"), 0.4);
+    }
+    if (dust.length > 0) {
+      dust = dust.filter((d) => (d.life -= lastDt) > 0);
+      for (const d of dust) {
+        d.x += d.vx * lastDt;
+        d.z += d.vz * lastDt;
+        d.y += 0.5 * lastDt;
+        const k = d.life / d.max;
+        const sz = 0.2 + (1 - k) * 0.4;
+        draw(SPH, Cm(T(d.x, d.y, d.z), Sc(sz, sz * 0.8, sz)), [0.95, 0.9, 0.8], 0.6 * k);
+      }
     }
     gl.depthMask(true);
 
@@ -2098,6 +2144,11 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   };
   const kd = (e: KeyboardEvent) => {
     keys.add(e.code);
+    if (e.code === "AltLeft" || e.code === "AltRight") e.preventDefault();
+    if ((e.code === "KeyW" || e.code === "ArrowUp") && !e.repeat) {
+      if (t - wTapT < 0.32) runToggle = true; // double-tap W = run until movement stops
+      wTapT = t;
+    }
     if (e.code === "Escape" && document.pointerLockElement) {
       try {
         document.exitPointerLock();
@@ -2213,6 +2264,13 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
       startQuest(0, 0);
       commit();
     },
+    setRun: (b: boolean) => {
+      runToggle = b;
+    },
+    setJoyRun: (b: boolean) => {
+      joyRun = b;
+    },
+    dbg: () => ({ x: px, z: pz, y: py, run: runOn, ride: S.ride, mute: S.mute, mode }),
     destroy: () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("keydown", kd);
@@ -2285,7 +2343,7 @@ export default function App() {
   });
   const [save, setSave] = useState<Save>(init);
   const [wrote, setWrote] = useState<Wrote[]>([]);
-  const [hud, setHud] = useState<Hud>({ mode: "world", wi: Math.max(0, init.quest), got: init.got, hint: false, practice: init.quest < 0, course: 0, cw: [], rows: 0, msg: "", mk: 0 });
+  const [hud, setHud] = useState<Hud>({ mode: "world", wi: Math.max(0, init.quest), got: init.got, hint: false, practice: init.quest < 0, course: 0, cw: [], rows: 0, msg: "", mk: 0, running: false, runBtn: false });
   const [ov, setOv] = useState<{ kind: Overlay; n: number }>({ kind: "intro", n: 0 });
   const [tab, setTab] = useState<"album" | "cos" | "parent">("album");
   const [noGL, setNoGL] = useState(false);
@@ -2321,6 +2379,7 @@ export default function App() {
       return undefined;
     }
     apiRef.current = api;
+    (window as unknown as { __swApi?: Api }).__swApi = api;
     return () => {
       api.destroy();
       apiRef.current = null;
@@ -2387,7 +2446,9 @@ export default function App() {
     if (isLocked()) return;
     setLockFail(true);
   };
-  const unlockPtr = () => {
+  const suppressPause = useRef(false);
+  const unlockPtr = (quiet = false) => {
+    if (quiet && document.pointerLockElement) suppressPause.current = true;
     try {
       if (document.pointerLockElement) document.exitPointerLock();
     } catch (err) {
@@ -2406,7 +2467,9 @@ export default function App() {
       if (was && !now) {
         const a = apiRef.current;
         if (a) a.input.jx = a.input.jy = 0;
-        setOv((o) => (o.kind === "none" ? { kind: "menu", n: 0 } : o));
+        const quiet = suppressPause.current;
+        suppressPause.current = false;
+        if (!quiet) setOv((o) => (o.kind === "none" ? { kind: "menu", n: 0 } : o));
       }
     };
 
@@ -2421,6 +2484,57 @@ export default function App() {
       document.removeEventListener("pointerlockchange", onChange);
       document.removeEventListener("mousemove", onMove);
     };
+  }, []);
+  const ovRef = useRef(ov);
+  ovRef.current = ov;
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const hudRef = useRef(hud);
+  hudRef.current = hud;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const code = e.code;
+      if (code === "Tab") e.preventDefault(); // keep focus inside the game
+      if (e.repeat) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA")) return;
+      const o = ovRef.current.kind;
+      const a = apiRef.current;
+      if (code === "AltLeft" || code === "AltRight") {
+        e.preventDefault();
+        unlockPtr(true); // free the mouse for the HUD buttons, no pause menu
+        return;
+      }
+      if (code === "Tab") {
+        unlockPtr(true);
+        if (o === "none") {
+          setTab("album");
+          setOv({ kind: "menu", n: 0 });
+        } else if (o === "menu") setOv({ kind: "none", n: 0 });
+        return;
+      }
+      if (code === "KeyM") {
+        unlockPtr(true);
+        if (o === "none") {
+          setTab("album");
+          setOv({ kind: "menu", n: 0 });
+        } else if (o === "menu") setOv({ kind: "none", n: 0 });
+        return;
+      }
+      if (o !== "none" || !a) return;
+      if (code === "KeyE") {
+        // ride / dismount the horse, or leave a parkour course
+        if (hudRef.current.mode === "course") a.exitCourse();
+        else if (saveRef.current.done[2]) a.setRide(!saveRef.current.ride);
+      } else if (code === "KeyN") {
+        a.audio();
+        a.setMute(!saveRef.current.mute);
+      } else if (code === "KeyR") {
+        a.setRun(!hudRef.current.runBtn);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
   const portrait = view.h > view.w * 1.05 && !rotOk;
   useEffect(() => {
@@ -2467,6 +2581,7 @@ export default function App() {
     if (a) {
       a.input.jx = dx / R;
       a.input.jy = dy / R;
+      a.setJoyRun(Math.hypot(dx, dy) / R > 0.9);
     }
     if (knobRef.current) knobRef.current.style.transform = "translate(" + dx + "px," + dy + "px)";
   };
@@ -2477,6 +2592,7 @@ export default function App() {
     if (a) {
       a.input.jx = 0;
       a.input.jy = 0;
+      a.setJoyRun(false);
     }
     if (knobRef.current) knobRef.current.style.transform = "translate(0px,0px)";
   };
@@ -2544,6 +2660,10 @@ export default function App() {
   /* styles */
   const card: CSSProperties = { background: "rgba(255,255,255,0.94)", color: INK, borderRadius: 22, boxShadow: "0 6px 18px rgba(0,0,0,0.18)" };
   const round = (size: number, bg: string): CSSProperties => ({ width: size, height: size, borderRadius: "50%", border: "4px solid rgba(255,255,255,0.9)", background: bg, color: INK, fontSize: size * 0.42, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 5px 0 rgba(0,0,0,0.25)", cursor: "pointer", pointerEvents: "auto", fontFamily: "inherit", padding: 0, lineHeight: 1 });
+  const keyTag = (k: string) =>
+    desk ? (
+      <span style={{ position: "absolute", top: -8, left: -6, background: "#23223A", color: "#fff", borderRadius: 8, padding: "0 6px", fontSize: 13, fontWeight: 800, lineHeight: "20px", border: "2px solid #fff", pointerEvents: "none", direction: "ltr" }}>{k}</span>
+    ) : null;
   const btn = (bg: string, fg = INK): CSSProperties => ({ minHeight: 60, padding: "0 22px", borderRadius: 20, border: "3px solid rgba(0,0,0,0.12)", background: bg, color: fg, fontSize: 24, fontWeight: 800, fontFamily: "inherit", cursor: "pointer", boxShadow: "0 5px 0 rgba(0,0,0,0.2)", lineHeight: 1.5 });
   const inputStyle: CSSProperties = { flex: "1 1 240px", minHeight: 50, fontSize: 20, padding: "0 12px", borderRadius: 14, border: "2px solid #9E9E9E", background: "#FFFFFF", color: INK, fontFamily: "monospace", direction: "ltr", textAlign: "center", boxSizing: "border-box" };
 
@@ -2579,7 +2699,7 @@ export default function App() {
         <div className="sw-bob" style={{ fontSize: 64 }}>🏝️</div>
         <div style={{ fontSize: 40, fontWeight: 900, lineHeight: 1.6 }}>عَالَمُ الْأَحْرُفِ</div>
         <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.7 }}>اجْمَعِ الْحُرُوفَ بِالتَّرْتِيبِ، وَابْنِ جَزِيرَتَكَ! 🌴</div>
-        <div style={{ fontSize: 18, lineHeight: 1.8, color: "#555" }}>🕹️ حَرِّكْ شَخْصِيَّتَكَ · ⬆️ اقْفِزْ · 👆 اسْحَبِ الشَّاشَةَ لِتُدِيرَ الْكَامِيرَا · 🌀 الْبَوَّابَاتُ = بَارْكُورُ الْحُرُوفِ</div>
+        <div style={{ fontSize: 18, lineHeight: 1.8, color: "#555" }}>🕹️ حَرِّكْ شَخْصِيَّتَكَ · 🏃 اُرْكُضْ: ⇧ Shift أَوْ زِرُّ اُرْكُضْ · ⬆️ اقْفِزْ · 👆 اسْحَبِ الشَّاشَةَ لِتُدِيرَ الْكَامِيرَا · 🌀 الْبَوَّابَاتُ = بَارْكُورُ الْحُرُوفِ</div>
         <button className="sw-btn" style={{ ...btn("#2EC27E", "#08301C"), marginTop: 10, minHeight: 72, fontSize: 30 }} onClick={() => { const a = api(); if (a) a.audio(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>▶ الْعَبْ</button>
       </>,
     );
@@ -2653,6 +2773,9 @@ export default function App() {
           {tabBtn("album", "📚 أَلْبُومِي " + ar(doneN) + "/" + ar(N))}
           {tabBtn("cos", "👕 مَلَابِسِي")}
           {tabBtn("parent", "⚙️ لِلْوَالِدَيْنِ")}
+        </div>
+        <div style={{ fontSize: 17, lineHeight: 1.8, color: "#555", margin: "-4px 0 10px" }}>🏃 لِلرَّكْضِ: اضْغَطْ ⇧ Shift مَعَ الْحَرَكَةِ، أَوِ انْقُرْ W مَرَّتَيْنِ، أَوْ زِرَّ اُرْكُضْ 🏃
+          <div>⌨️ Space = قَفْز · E = الْحِصَان · M / Tab = الْقَائِمَة · N = الصَّوْت · F = مِلْءُ الشَّاشَةِ · Esc = تَوَقُّف · Alt = تَحْرِيرُ الْمَاوس</div>
         </div>
         {tab === "album" && (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(104px, 1fr))", gap: 8 }}>
@@ -2743,6 +2866,11 @@ export default function App() {
           <div style={{ ...card, padding: 20, fontSize: 22, fontWeight: 700, textAlign: "center", lineHeight: 1.7 }}>هَذَا الْمُتَصَفِّحُ لَا يَدْعَمُ الرُّسُومَ ثُلَاثِيَّةَ الْأَبْعَادِ (WebGL) 😔</div>
         </div>
       )}
+      {desk && locked && ov.kind === "none" && (
+        <div style={{ position: "absolute", left: "50%", bottom: 18, transform: "translateX(-50%)", zIndex: 20, pointerEvents: "none", background: "rgba(35,34,58,0.72)", color: "#fff", borderRadius: 18, padding: "6px 16px", fontSize: 17, fontWeight: 800, whiteSpace: "nowrap" }}>
+          🖱️ Alt أَو Tab = الماوس · Space = قفز · Shift = ركض · E = حصان · M = قائمة · Esc = توقف · F = ملء الشاشة
+        </div>
+      )}
       {desk && ov.kind === "none" && !locked && (
         <div style={{ position: "absolute", left: "50%", bottom: 18, transform: "translateX(-50%)", zIndex: 20, pointerEvents: "none", background: "rgba(35,34,58,0.72)", color: "#fff", borderRadius: 18, padding: "8px 18px", fontSize: 20, fontWeight: 800, whiteSpace: "nowrap" }}>
           {lockFail ? "🖱️ اسْحَبِ الْفَأْرَةَ لِتُدِيرَ الْكَامِيرَا" : "🖱️ اضْغَطْ لِلَّعِبِ — Esc لِلْخُرُوجِ"}
@@ -2751,10 +2879,10 @@ export default function App() {
       {/* HUD */}
       <div style={{ position: "absolute", inset: 0, pointerEvents: "none", zIndex: 10 }}>
         <div style={{ position: "absolute", top: 10, left: 10, display: "flex", gap: 8 }}>
-          <button className="sw-btn" aria-label="القائمة" onClick={() => { unlockPtr(); setTab("album"); setOv({ kind: "menu", n: 0 }); }} style={round(short ? 54 : 62, "#FFFFFF")}>☰</button>
-          <button className="sw-btn" aria-label="الصوت" onClick={() => { const a = api(); if (a) { a.audio(); a.setMute(!save.mute); } }} style={round(short ? 54 : 62, "#FFFFFF")}>{save.mute ? "🔇" : "🔊"}</button>
+          <button className="sw-btn" aria-label="القائمة" onClick={() => { unlockPtr(); setTab("album"); setOv({ kind: "menu", n: 0 }); }} style={{ ...round(short ? 54 : 62, "#FFFFFF"), position: "relative" }}>☰{keyTag("M")}</button>
+          <button className="sw-btn" aria-label="الصوت" onClick={() => { const a = api(); if (a) { a.audio(); a.setMute(!save.mute); } }} style={{ ...round(short ? 54 : 62, "#FFFFFF"), position: "relative" }}>{save.mute ? "🔇" : "🔊"}{keyTag("N")}</button>
           {hud.mode === "course" && (
-            <button className="sw-btn" aria-label="رجوع للجزيرة" onClick={() => { const a = api(); if (a) a.exitCourse(); }} style={round(short ? 54 : 62, "#FFE08A")}>🏝️</button>
+            <button className="sw-btn" aria-label="رجوع للجزيرة" onClick={() => { const a = api(); if (a) a.exitCourse(); }} style={{ ...round(short ? 54 : 62, "#FFE08A"), position: "relative" }}>🏝️{keyTag("E")}</button>
           )}
         </div>
         <div style={{ position: "absolute", top: 10, right: 10, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
@@ -2786,19 +2914,33 @@ export default function App() {
             <div ref={knobRef} style={{ width: R * 0.95, height: R * 0.95, borderRadius: "50%", background: "#FFFFFF", boxShadow: "0 4px 10px rgba(0,0,0,0.25)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: R * 0.4 }}>🕹️</div>
           </div>
         </div>
-        {/* jump + ride (bottom-right) */}
-        <div style={{ position: "absolute", right: 22, bottom: 22, display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
+        {/* jump + run + ride (bottom-right) */}
+        <div style={{ position: "absolute", right: 22, bottom: 22, display: "flex", flexDirection: "row-reverse", alignItems: "flex-end", gap: 14 }}>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
           {hud.mode === "world" && !!save.done[2] && (
-            <button className="sw-btn" aria-label="اركب الحصان" onClick={() => { const a = api(); if (a) a.setRide(!save.ride); }} style={round(short ? 62 : 72, save.ride ? "#FFD23F" : "#FFFFFF")}>🐴</button>
+            <button className="sw-btn" aria-label="اركب الحصان" onClick={() => { const a = api(); if (a) a.setRide(!save.ride); }} style={{ ...round(short ? 62 : 72, save.ride ? "#FFD23F" : "#FFFFFF"), position: "relative" }}>🐴{keyTag("E")}</button>
           )}
           <button
             className="sw-btn"
             aria-label="اقفز"
             onPointerDown={(e: PointerEvent<HTMLButtonElement>) => { e.preventDefault(); const a = api(); if (a) { a.audio(); a.jump(); } }}
-            style={{ ...round(short ? 104 : 124, "#2EC27E"), flexDirection: "column", color: "#08301C", fontSize: short ? 22 : 26 }}
+            style={{ ...round(short ? 104 : 124, "#2EC27E"), position: "relative", flexDirection: "column", color: "#08301C", fontSize: short ? 22 : 26 }}
           >
+            {keyTag("Space")}
             <span style={{ fontSize: short ? 34 : 42, lineHeight: 1 }}>⬆️</span>
             <span>اقْفِزْ</span>
+          </button>
+          </div>
+          <button
+            className="sw-btn"
+            aria-label="اركض"
+            aria-pressed={hud.runBtn}
+            onPointerDown={(e: PointerEvent<HTMLButtonElement>) => { e.preventDefault(); const a = api(); if (a) { a.audio(); a.setRun(!hud.runBtn); } }}
+            style={{ ...round(short ? 80 : 96, hud.runBtn ? "#FF9F1C" : "#FFFFFF"), position: "relative", flexDirection: "column", color: hud.runBtn ? "#4A2500" : INK, fontSize: short ? 18 : 22, boxShadow: hud.runBtn ? "0 0 0 6px rgba(255,159,28,0.45), 0 6px 14px rgba(0,0,0,0.25)" : undefined }}
+          >
+            {keyTag("Shift")}
+            <span style={{ fontSize: short ? 28 : 34, lineHeight: 1 }}>🏃</span>
+            <span>اُرْكُضْ</span>
           </button>
         </div>
       </div>

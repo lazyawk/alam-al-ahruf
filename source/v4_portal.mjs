@@ -1,0 +1,40 @@
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const [url, prefix] = process.argv.slice(2);
+const port = 9300 + Math.floor(Math.random() * 500);
+const chrome = spawn("google-chrome", ["--headless=new", "--no-sandbox", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--hide-scrollbars", `--remote-debugging-port=${port}`, "--user-data-dir=/tmp/v4n-" + port, "about:blank"], { stdio: "ignore" });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let ver; for (let i = 0; i < 50; i++) { try { ver = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); break; } catch { await sleep(200); } }
+const ws = new WebSocket(ver.find((t) => t.type === "page").webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0; const pend = new Map(); const errors = [];
+ws.onmessage = (m) => { const d = JSON.parse(m.data);
+  if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); }
+  else if (d.method === "Runtime.exceptionThrown") errors.push("EXC " + (d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text));
+};
+const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async (e) => { const r = await send("Runtime.evaluate", { expression: e, returnByValue: true, awaitPromise: true }); return r.result?.exceptionDetails ? "EVALERR " + (r.result.exceptionDetails.exception?.description || "") : r.result?.result?.value; };
+const shot = async (n) => { const s = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(`/workspace/alam-al-ahruf-shots/${prefix}_${n}.png`, Buffer.from(s.result.data, "base64")); };
+await send("Runtime.enable"); await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+await send("Network.clearBrowserCookies");
+await send("Page.navigate", { url }); await sleep(1500);
+await ev("try{localStorage.clear()}catch(e){}; window.name=''; document.cookie.split(';').forEach(c=>{document.cookie=c.split('=')[0].trim()+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'})");
+await send("Page.navigate", { url }); await sleep(4000);
+const key = async (code, vk) => { await send("Input.dispatchKeyEvent", { type: "rawKeyDown", code, key: code, windowsVirtualKeyCode: vk }); await send("Input.dispatchKeyEvent", { type: "keyUp", code, key: code, windowsVirtualKeyCode: vk }); await sleep(500); };
+const nav = () => ev("(()=>{const d=[...document.querySelectorAll('div[aria-hidden=true]')].find(d=>d.lastElementChild&&d.lastElementChild.textContent.includes('🌀')); return d? JSON.stringify({display:d.style.display, tf:d.style.transform, arrow:d.firstElementChild.style.transform, label:d.lastElementChild.textContent}) : 'none'})()");
+await ev("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('الْعَبْ'))?.click()"); await sleep(1200);
+
+await ev("window.__swApi.enterCourse(0)"); await sleep(1500);
+console.log("in course:", JSON.stringify(await ev("window.__swApi.dbg().mode")));
+await ev("window.__swApi.dbgWin()"); await sleep(800);
+await shot("3_course_win");
+await ev("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('رُجُوعٌ لِلْجَزِيرَةِ'))?.click()"); await sleep(700);
+console.log("toast:", await ev("[...document.querySelectorAll('div')].map(d=>d.children.length===0?d.textContent:'').filter(t=>t.includes('فُتِحَتْ')).join('|')"));
+await shot("4_portal_unlock_toast");
+await sleep(2500);
+await ev("window.__swApi.dbgPortal(1)"); await sleep(800);
+console.log("near portal 2:", JSON.stringify(await ev("JSON.stringify(window.__swApi.dbg())")).slice(0,300));
+await shot("5_near_portal2");
+console.log("ERRORS:", errors.length); errors.forEach((e) => console.log("  ", e));
+ws.close(); chrome.kill();

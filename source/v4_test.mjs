@@ -1,0 +1,106 @@
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const [url, prefix] = process.argv.slice(2);
+const port = 9300 + Math.floor(Math.random() * 500);
+const chrome = spawn("google-chrome", ["--headless=new", "--no-sandbox", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--hide-scrollbars", `--remote-debugging-port=${port}`, "--user-data-dir=/tmp/v4-" + port, "about:blank"], { stdio: "ignore" });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let ver; for (let i = 0; i < 50; i++) { try { ver = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); break; } catch { await sleep(200); } }
+const ws = new WebSocket(ver.find((t) => t.type === "page").webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0; const pend = new Map(); const errors = [];
+ws.onmessage = (m) => { const d = JSON.parse(m.data);
+  if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); }
+  else if (d.method === "Runtime.exceptionThrown") errors.push("EXC " + (d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text));
+  else if (d.method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(d.params.type)) errors.push("console " + d.params.args.map((a) => a.value || a.description).join(" "));
+};
+const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async (e) => { const r = await send("Runtime.evaluate", { expression: e, returnByValue: true, awaitPromise: true }); return r.result?.exceptionDetails ? "EVALERR " + (r.result.exceptionDetails.exception?.description || "") : r.result?.result?.value; };
+const shot = async (n) => { const s = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(`/workspace/alam-al-ahruf-shots/${prefix}_${n}.png`, Buffer.from(s.result.data, "base64")); };
+await send("Runtime.enable"); await send("Page.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+const fresh = async (u) => {
+  await send("Page.navigate", { url: "about:blank" }); await sleep(300);
+  await send("Network.clearBrowserCookies");
+  await send("Page.navigate", { url: u }); await sleep(1500);
+  await ev("try{localStorage.clear();sessionStorage.clear()}catch(e){}; window.name=''; document.cookie.split(';').forEach(c=>{document.cookie=c.split('=')[0].trim()+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'})");
+  await send("Page.navigate", { url: u }); await sleep(4000);
+};
+const dbg = async () => JSON.parse(await ev("JSON.stringify(window.__swApi.dbg())"));
+const key = async (code, vk, mods = 0, k = code) => { await send("Input.dispatchKeyEvent", { type: "rawKeyDown", code, key: k, windowsVirtualKeyCode: vk, modifiers: mods }); await send("Input.dispatchKeyEvent", { type: "keyUp", code, key: k, windowsVirtualKeyCode: vk, modifiers: mods }); await sleep(500); };
+const mouse = (type, x, y) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+const clickText = async (txt) => { const p = await ev(`(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.textContent.includes(${JSON.stringify(txt)}) || b.getAttribute("aria-label")===${JSON.stringify(txt)}); if(!b) return null; const r=b.getBoundingClientRect(); return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)})})()`); if (!p) return "missing " + txt; const c = JSON.parse(p); await mouse("mousePressed", c.x, c.y); await mouse("mouseReleased", c.x, c.y); await sleep(700); return "clicked " + txt; };
+const st = async (label) => { const d = await dbg(); console.log("  " + label, JSON.stringify({ show: d.show, paused: d.paused, mode: d.mode, pos: [+d.x.toFixed(1), +d.z.toFixed(1)], camYaw: +d.camYaw.toFixed(2), tgt: d.tgt.map((v) => +v.toFixed(1)) })); return d; };
+const moveCheck = async (label) => { await send("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "KeyD", key: "d", windowsVirtualKeyCode: 68 }); const a = await dbg(); await sleep(900); const b = await dbg(); await send("Input.dispatchKeyEvent", { type: "keyUp", code: "KeyD", key: "d", windowsVirtualKeyCode: 68 }); console.log("  " + label + ": moved", Math.hypot(b.x - a.x, b.z - a.z).toFixed(2)); };
+const save = async () => JSON.parse(await ev("(()=>{const s=localStorage.getItem('saad-world-v1'); try{return JSON.stringify(JSON.parse(s))}catch(e){return JSON.stringify({raw:s})}})()"));
+const guardVisible = () => ev("[...document.querySelectorAll('div')].some(d=>d.children.length===0&&d.textContent.includes('لِلْوَالِدَيْنِ فَقَطْ'))");
+const typeAns = async (txt) => { await ev("(()=>{const i=document.querySelector('input[aria-label=\"جواب السؤال\"]'); i.focus(); i.select();})()"); for (const ch of txt) { await send("Input.insertText", { text: ch }); } await sleep(300); };
+
+console.log("=== A) stuck camera: celebrate card -> M menu -> close menu");
+await fresh(url + "#desk");
+await clickText("الْعَبْ"); await sleep(800);
+await ev("window.__swApi.dbgComplete()"); await sleep(3500);
+await st("celebrate card up");
+await key("KeyM", 77); await shot("A1_menu_over_celebrate");
+await key("KeyM", 77); await sleep(1200);
+await st("after closing menu");
+await shot("A2_after_menu_close");
+await moveCheck("move");
+
+console.log("=== B) album 'show me' look, then menu, then close");
+await key("KeyM", 77); await sleep(500);
+console.log("  album click:", await ev(`(()=>{const b=[...document.querySelectorAll("button")].find(b=>(b.getAttribute("aria-label")||"")==="كِتَابٌ" || b.textContent.includes("كِتَاب")); if(!b) return "no book"; b.click(); return "clicked"})()`));
+await sleep(800);
+await st("album look running");
+await key("KeyM", 77); await key("KeyM", 77); await sleep(600);
+await st("after menu open+close during look");
+await moveCheck("move");
+
+console.log("=== C) H respawn from far away + menu button");
+await send("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "KeyW", key: "w", windowsVirtualKeyCode: 87 }); await sleep(2500); await send("Input.dispatchKeyEvent", { type: "keyUp", code: "KeyW", key: "w", windowsVirtualKeyCode: 87 });
+await st("walked away");
+await shot("C1_portal_labels_and_arrow");
+await key("KeyH", 72); await sleep(400);
+await st("after H");
+await send("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "KeyW", key: "w", windowsVirtualKeyCode: 87 }); await sleep(2000); await send("Input.dispatchKeyEvent", { type: "keyUp", code: "KeyW", key: "w", windowsVirtualKeyCode: 87 });
+await key("KeyM", 77); await sleep(500);
+await shot("C2_pause_menu_home_button");
+console.log("  home button:", await clickText("ارجع للبيت"));
+await sleep(600);
+await st("after menu home button");
+
+console.log("=== D) parent cheat via Ctrl+Shift+U");
+await key("KeyU", 85, 2 | 8, "U");
+console.log("  guard visible:", await guardVisible());
+await shot("D1_guard");
+await typeAns("5");
+await ev("(()=>{const bs=[...document.querySelectorAll('button')].filter(b=>b.textContent.trim().startsWith('🔓 افْتَحِ')); bs[bs.length-1]?.click()})()"); await sleep(400);
+console.log("  wrong answer -> guard still visible:", await guardVisible(), "err:", await ev("[...document.querySelectorAll('div')].some(d=>d.textContent==='الْجَوَابُ غَيْرُ صَحِيحٍ، حَاوِلْ مَرَّةً أُخْرَى')"));
+await shot("D2_guard_wrong");
+await typeAns("١٩");
+await ev("(()=>{const bs=[...document.querySelectorAll('button')].filter(b=>b.textContent.trim().startsWith('🔓 افْتَحِ')); bs[bs.length-1]?.click()})()"); await sleep(800);
+console.log("  guard visible after correct:", await guardVisible());
+console.log("  save:", JSON.stringify(await save()));
+await key("KeyM", 77); await sleep(500);
+await shot("D3_after_cheat_in_game");
+await ev("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('لِلْوَالِدَيْنِ'))?.click()"); await sleep(600);
+await shot("D4_parent_tab");
+
+console.log("=== E) persistence after reload");
+await send("Page.navigate", { url: url + "#desk" }); await sleep(4000);
+await clickText("الْعَبْ"); await sleep(800);
+await key("KeyM", 77); await sleep(800);
+console.log("  album label:", await ev("(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.includes('أَلْبُومِي')); return b?b.textContent:null})()"));
+await shot("E1_reload_menu");
+
+console.log("=== F) reset via parent tab (guard)");
+await key("KeyM", 77); await sleep(600);
+await ev("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('لِلْوَالِدَيْنِ'))?.click()"); await sleep(600);
+console.log("  reset button:", await ev("(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.includes('مَسْحُ التَّقَدُّمِ')); if(!b) return 'missing'; b.click(); return 'clicked'})()")); await sleep(500);
+console.log("  guard visible:", await guardVisible());
+await shot("F1_reset_guard");
+await typeAns("19");
+await ev("[...document.querySelectorAll('button')].find(b=>b.textContent.trim().startsWith('🗑️ امْسَحْ'))?.click()"); await sleep(800);
+console.log("  save:", JSON.stringify(await save()));
+await shot("F2_after_reset");
+console.log("ERRORS:", errors.length); errors.forEach((e) => console.log("  ", e));
+ws.close(); chrome.kill();

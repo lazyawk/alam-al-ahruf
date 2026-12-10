@@ -1237,7 +1237,15 @@ type Api = {
   perf: () => { ms: number; calls: number; frames: number };
   setRun: (b: boolean) => void;
   setJoyRun: (b: boolean) => void;
-  dbg: () => { x: number; z: number; y: number; run: boolean; ride: boolean; mute: boolean; mode: string };
+  dbg: () => { x: number; z: number; y: number; run: boolean; ride: boolean; mute: boolean; mode: string; show: { i: number; look: boolean; sent: boolean } | null; paused: boolean; camYaw: number; pitchOff: number; tgt: number[] };
+  dbgComplete: () => void;
+  clearInput: () => void;
+  setNavEl: (el: HTMLDivElement | null) => void;
+  resume: () => void;
+  goHome: () => void;
+  cheatAll: () => void;
+  dbgWin: () => void;
+  dbgPortal: (k: number) => void;
 };
 type Coin = CoinSpec & { got: boolean; cool: number; shake: number };
 type Plat = PSpec & { cx: number; px: number; crumble: number; dead: boolean; fall: number };
@@ -1296,12 +1304,12 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
 
   /* textures drawn with the 2D canvas (handles Arabic shaping and colour emoji) */
   const texCache = new Map<string, WebGLTexture | null>();
-  const getTex = (key: string, paint: (c: CanvasRenderingContext2D) => void): WebGLTexture | null => {
+  const getTex = (key: string, paint: (c: CanvasRenderingContext2D) => void, tw = 128, th = 128): WebGLTexture | null => {
     const hit = texCache.get(key);
     if (hit !== undefined) return hit;
     const cv = document.createElement("canvas");
-    cv.width = 128;
-    cv.height = 128;
+    cv.width = tw;
+    cv.height = th;
     const c = cv.getContext("2d");
     let tex: WebGLTexture | null = null;
     if (c) {
@@ -1360,6 +1368,47 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
       c.fillStyle = "#23223A";
       c.font = "bold 80px " + AF;
       c.fillText(l, 64, 66);
+    });
+  /* wide pill label, e.g. the requirement floating over a locked parkour portal */
+  const pillT = (text: string, bg: string) =>
+    getTex(
+      "p" + text + bg,
+      (c: CanvasRenderingContext2D) => {
+        c.fillStyle = bg;
+        c.beginPath();
+        c.moveTo(60, 8);
+        c.lineTo(452, 8);
+        c.arc(452, 64, 56, -Math.PI / 2, Math.PI / 2);
+        c.lineTo(60, 120);
+        c.arc(60, 64, 56, Math.PI / 2, -Math.PI / 2);
+        c.closePath();
+        c.fill();
+        c.lineWidth = 8;
+        c.strokeStyle = "#FFFFFF";
+        c.stroke();
+        c.fillStyle = "#FFFFFF";
+        c.font = "bold 52px " + AF + "," + EF;
+        c.fillText(text, 256, 68);
+      },
+      512,
+      128,
+    );
+  const arrowT = () =>
+    getTex("navArrow", (c: CanvasRenderingContext2D) => {
+      c.fillStyle = "#FFD23F";
+      c.strokeStyle = "#7A4B00";
+      c.lineWidth = 8;
+      c.beginPath();
+      c.moveTo(64, 8);
+      c.lineTo(116, 70);
+      c.lineTo(86, 70);
+      c.lineTo(86, 120);
+      c.lineTo(42, 120);
+      c.lineTo(42, 70);
+      c.lineTo(12, 70);
+      c.closePath();
+      c.fill();
+      c.stroke();
     });
   const labelT = (text: string, bg: string) =>
     getTex("l" + text + bg, (c: CanvasRenderingContext2D) => {
@@ -1424,6 +1473,8 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   let show: { i: number; t0: number; sent: boolean; look: boolean; conf: boolean } | null = null;
   type Bit = { x: number; y: number; z: number; vx: number; vy: number; vz: number; c: V3; r: number; life: number };
   let bits: Bit[] = [];
+  let portalToast = ""; // shown when the player returns to the island after winning a course
+  const PORTAL_NAME = ["بَارْكُور ١", "بَارْكُور ٢", "بَارْكُور ٣", "بَارْكُور ٤"];
   const CONF_COL = ["#FFC857", "#7EE0C3", "#A5B4FF", "#FF9E7D", "#F8A5C2", "#E53935"].map(hx);
   let cy = 0;
   let cdist = 9;
@@ -1550,6 +1601,10 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     tgt = [px, 1.4, pz];
     inPortal = -1;
     pushHud();
+    if (portalToast) {
+      toast(portalToast);
+      portalToast = "";
+    }
   }
   function winCourse() {
     if (!run) return;
@@ -1560,6 +1615,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     S.cos = headFix(S.cos, k);
     commit();
     sfx.win();
+    if (k + 1 < PORTALS.length) portalToast = "🎉 فُتِحَتْ بَوَّابَةُ " + PORTAL_NAME[k + 1] + "! 🎉";
     cb.overlay("courseWin", k);
   }
   function respawn() {
@@ -1992,6 +2048,61 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     return out;
   }
 
+  /* screen-edge arrow pointing to the nearest open parkour portal */
+  let navEl: HTMLDivElement | null = null;
+  function updateNav() {
+    const el = navEl;
+    if (!el) return;
+    const hide = () => {
+      if (el.style.display !== "none") el.style.display = "none";
+    };
+    if (mode !== "world" || show) return hide();
+    let best = -1;
+    let bd = 1e9;
+    PORTALS.forEach(([x, z], k) => {
+      if (!(k === 0 || S.troph[k - 1])) return;
+      const d = Math.hypot(px - x, pz - z);
+      if (d < bd) {
+        bd = d;
+        best = k;
+      }
+    });
+    if (best < 0 || bd < 7) return hide();
+    const [x, z] = PORTALS[best];
+    const m = VP;
+    const cx = m[0] * x + m[4] * 2.2 + m[8] * z + m[12];
+    const cyw = m[1] * x + m[5] * 2.2 + m[9] * z + m[13];
+    const cw = m[3] * x + m[7] * 2.2 + m[11] * z + m[15];
+    const W = canvas.clientWidth;
+    const H = canvas.clientHeight;
+    let sx = cx / cw;
+    let sy = -cyw / cw;
+    if (cw <= 0) {
+      sx = -sx;
+      sy = -sy;
+      const l = Math.hypot(sx, sy) || 1;
+      sx = (sx / l) * 4;
+      sy = (sy / l) * 4;
+    }
+    const pad = 0.2;
+    const inside = Math.abs(sx) < 1 - pad && Math.abs(sy) < 1 - pad;
+    if (inside) return hide();
+    const sc = Math.min((1 - pad) / Math.max(1e-6, Math.abs(sx)), (1 - pad) / Math.max(1e-6, Math.abs(sy)));
+    sx *= sc;
+    sy *= sc;
+    const lxp = ((sx + 1) / 2) * W;
+    const lyp = ((sy + 1) / 2) * H;
+    const ang = (Math.atan2(sx * (W / H), -sy) * 180) / Math.PI;
+    el.style.display = "flex";
+    el.style.transform = "translate(" + Math.round(lxp) + "px," + Math.round(lyp) + "px) translate(-50%,-50%)";
+    const a = el.firstElementChild as HTMLElement | null;
+    if (a) a.style.transform = "rotate(" + Math.round(ang) + "deg)";
+    const lab = el.lastElementChild as HTMLElement | null;
+    if (lab) {
+      const txt = "🌀 " + PORTAL_NAME[best] + " · " + ar(Math.round(bd)) + " م";
+      if (lab.textContent !== txt) lab.textContent = txt;
+    }
+  }
   function render() {
     resize();
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -2109,7 +2220,9 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
       PORTALS.forEach(([x, z], k) => {
         const open = k === 0 || !!S.troph[k - 1];
         sprite(labelT(open ? (S.troph[k] ? "🏆" : ar(k + 1)) : "🔒", PORTAL_COL[k]), x, 1.9, z, 1.5, 1.5);
+        if (!open) sprite(pillT("🔒 أَنْهِ " + PORTAL_NAME[k - 1] + " لِتَفْتَحَ", "#3A3550"), x, 0.95, z, 4.4, 1.1);
       });
+      updateNav();
     } else if (run) {
       for (const p of run.plats) {
         if (p.kind === 1 && !(p.dead && p.fall > 0.5)) sprite(tileT(p.letter, Math.round(p.x / 2.9 + 2)), p.cx, p.y + 1.25 - (p.dead ? p.fall * p.fall * 9 : 0), p.z, 1.35, 1.35);
@@ -2172,12 +2285,76 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   const ku = (e: KeyboardEvent) => {
     keys.delete(e.code);
   };
-  const blur = () => keys.clear();
+  const clearInput = () => {
+    keys.clear();
+    input.jx = 0;
+    input.jy = 0;
+    joyRun = false;
+    jumpBuf = 0;
+  };
+  const blur = () => clearInput();
+  const onVis = () => {
+    if (document.hidden) clearInput();
+  };
+  document.addEventListener("visibilitychange", onVis);
   window.addEventListener("keydown", kd);
   window.addEventListener("keyup", ku);
   window.addEventListener("blur", blur);
   startQuest(S.quest, S.got);
   raf = requestAnimationFrame(frame);
+
+  /* put the camera right behind the player (used after menus and respawn) */
+  function recenterCam() {
+    camYaw = yaw + Math.PI;
+    pitchOff = 0;
+    cy = camYaw;
+    cpitch = mode === "world" ? 0.42 : 0.5;
+    const ride = mode === "world" && S.ride;
+    tgt = [px, py + (ride ? 2.2 : 1.4), pz];
+    cdist = mode === "world" ? (ride ? 10 : 9) : 9.5;
+  }
+  /* end a leftover unlock showcase / album look; start the next quest if its celebration was skipped */
+  function endShow() {
+    if (show && !show.look) startQuest(S.quest, 0);
+    show = null;
+  }
+  /* «ارجع للبيت»: back to the spawn point in front of the house, on the island */
+  function goHome() {
+    endShow();
+    if (mode === "course") {
+      run = null;
+      mode = "world";
+    }
+    px = 0;
+    py = 0;
+    pz = 4;
+    vy = 0;
+    kx = 0;
+    kz = 0;
+    yaw = Math.PI;
+    ground = -1;
+    inPortal = -1;
+    clearInput();
+    recenterCam();
+    pushHud();
+  }
+  /* parent cheat: everything done */
+  function cheatAll() {
+    endShow();
+    bits = [];
+    S.done = S.done.map(() => 1);
+    S.troph = S.troph.map(() => 1);
+    S.quest = -1;
+    S.got = 0;
+    ut.fill(t - 5);
+    if (mode === "course") {
+      run = null;
+      mode = "world";
+    }
+    startQuest(-1, 0);
+    commit();
+    pushHud();
+  }
 
   return {
     input,
@@ -2190,10 +2367,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     },
     pause: (b: boolean) => {
       paused = b;
-      if (b) {
-        input.jx = 0;
-        input.jy = 0;
-      }
+      if (b) clearInput();
     },
     audio: () => sfx.init(),
     cont: () => {
@@ -2270,12 +2444,32 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     setJoyRun: (b: boolean) => {
       joyRun = b;
     },
-    dbg: () => ({ x: px, z: pz, y: py, run: runOn, ride: S.ride, mute: S.mute, mode }),
+    dbg: () => ({ x: px, z: pz, y: py, run: runOn, ride: S.ride, mute: S.mute, mode, show: show ? { i: show.i, look: show.look, sent: show.sent } : null, paused, camYaw, pitchOff, tgt: [tgt[0], tgt[1], tgt[2]] }),
+    dbgComplete: () => completeQuest(),
+    resume: () => {
+      endShow();
+      clearInput();
+      recenterCam();
+    },
+    goHome: () => goHome(),
+    cheatAll: () => cheatAll(),
+    dbgWin: () => winCourse(),
+    dbgPortal: (k: number) => {
+      const [x, z] = PORTALS[k];
+      const d = Math.hypot(x, z);
+      px = x - (x / d) * 3.5;
+      pz = z - (z / d) * 3.5;
+    },
+    clearInput: () => clearInput(),
+    setNavEl: (el: HTMLDivElement | null) => {
+      navEl = el;
+    },
     destroy: () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("keydown", kd);
       window.removeEventListener("keyup", ku);
       window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", onVis);
       if (sfx.ctx) void sfx.ctx.close();
     },
   };
@@ -2348,7 +2542,10 @@ export default function App() {
   const [tab, setTab] = useState<"album" | "cos" | "parent">("album");
   const [noGL, setNoGL] = useState(false);
   const [rotOk, setRotOk] = useState(false);
-  const [askReset, setAskReset] = useState(false);
+  const [guard, setGuard] = useState<"" | "cheat" | "reset">("");
+  const [guardAns, setGuardAns] = useState("");
+  const [guardErr, setGuardErr] = useState(false);
+  const [parentMsg, setParentMsg] = useState("");
   const [codeIn, setCodeIn] = useState("");
   const [codeMsg, setCodeMsg] = useState("");
   const [thumbs, setThumbs] = useState<string[]>([]);
@@ -2466,7 +2663,7 @@ export default function App() {
       }
       if (was && !now) {
         const a = apiRef.current;
-        if (a) a.input.jx = a.input.jy = 0;
+        if (a) a.clearInput();
         const quiet = suppressPause.current;
         suppressPause.current = false;
         if (!quiet) setOv((o) => (o.kind === "none" ? { kind: "menu", n: 0 } : o));
@@ -2511,6 +2708,10 @@ export default function App() {
           setTab("album");
           setOv({ kind: "menu", n: 0 });
         } else if (o === "menu") setOv({ kind: "none", n: 0 });
+        else if (o === "celebrate") {
+          setTab("album");
+          setOv({ kind: "menu", n: 0 });
+        }
         return;
       }
       if (code === "KeyM") {
@@ -2519,9 +2720,39 @@ export default function App() {
           setTab("album");
           setOv({ kind: "menu", n: 0 });
         } else if (o === "menu") setOv({ kind: "none", n: 0 });
+        else if (o === "celebrate") {
+          setTab("album");
+          setOv({ kind: "menu", n: 0 });
+        }
+        return;
+      }
+      if (e.ctrlKey && e.shiftKey && code === "KeyU") {
+        e.preventDefault();
+        unlockPtr(true);
+        setGuard("cheat");
+        setGuardAns("");
+        setGuardErr(false);
+        return;
+      }
+      if (o === "celebrate" && a && (code === "Space" || code === "Enter")) {
+        a.cont();
+        a.resume();
+        setOv({ kind: "none", n: 0 });
+        return;
+      }
+      if (o === "menu" && a && code === "KeyH") {
+        a.goHome();
+        a.resume();
+        setOv({ kind: "none", n: 0 });
+        lockPtr();
         return;
       }
       if (o !== "none" || !a) return;
+      if (code === "KeyH") {
+        a.goHome();
+        a.resume();
+        return;
+      }
       if (code === "KeyE") {
         // ride / dismount the horse, or leave a parkour course
         if (hudRef.current.mode === "course") a.exitCourse();
@@ -2540,6 +2771,16 @@ export default function App() {
   useEffect(() => {
     if (apiRef.current) apiRef.current.pause(ov.kind !== "none" || portrait);
   }, [ov.kind, portrait]);
+  /* back to play after a menu / celebration: drop any leftover showcase and put the camera behind the player */
+  const prevOv = useRef(ov.kind);
+  useEffect(() => {
+    const was = prevOv.current;
+    prevOv.current = ov.kind;
+    if (ov.kind === "none" && (was === "menu" || was === "celebrate" || was === "courseWin")) {
+      const a = apiRef.current;
+      if (a) a.resume();
+    }
+  }, [ov.kind]);
   useEffect(() => {
     if (!hud.msg) return undefined;
     const id = setTimeout(() => setHud((o) => ({ ...o, msg: "" })), 2600);
@@ -2644,6 +2885,29 @@ export default function App() {
     } catch (err) {
       manual();
     }
+  };
+  const openGuard = (g: "cheat" | "reset") => {
+    unlockPtr(true);
+    setGuard(g);
+    setGuardAns("");
+    setGuardErr(false);
+  };
+  const guardOk = () => {
+    const v = guardAns.trim().replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+    if (v !== "19") {
+      setGuardErr(true);
+      return;
+    }
+    const a = api();
+    if (guard === "cheat") {
+      if (a) a.cheatAll();
+      setParentMsg("🎉 تَمَّ فَتْحُ كُلِّ شَيْءٍ: ٢٨ كَلِمَةً وَ٤ بَارْكُور وَالْمَلَابِسُ ✅");
+    } else if (guard === "reset") {
+      if (a) a.reset();
+      setParentMsg("🗑️ تَمَّ مَسْحُ التَّقَدُّمِ");
+    }
+    setGuard("");
+    setGuardAns("");
   };
   const importCode = () => {
     const p = parseCode(codeIn);
@@ -2774,8 +3038,11 @@ export default function App() {
           {tabBtn("cos", "👕 مَلَابِسِي")}
           {tabBtn("parent", "⚙️ لِلْوَالِدَيْنِ")}
         </div>
+        <div style={{ display: "flex", justifyContent: "center", margin: "0 0 10px" }}>
+          <button className="sw-btn" aria-label="ارجع للبيت" onClick={() => { const a = api(); if (a) { a.goHome(); a.resume(); } setOv({ kind: "none", n: 0 }); lockPtr(); }} style={{ ...btn("#BDE7FF"), minHeight: 52, fontSize: 20, padding: "0 16px", position: "relative" }}>🏠 ارْجِعْ لِلْبَيْتِ{keyTag("H")}</button>
+        </div>
         <div style={{ fontSize: 17, lineHeight: 1.8, color: "#555", margin: "-4px 0 10px" }}>🏃 لِلرَّكْضِ: اضْغَطْ ⇧ Shift مَعَ الْحَرَكَةِ، أَوِ انْقُرْ W مَرَّتَيْنِ، أَوْ زِرَّ اُرْكُضْ 🏃
-          <div>⌨️ Space = قَفْز · E = الْحِصَان · M / Tab = الْقَائِمَة · N = الصَّوْت · F = مِلْءُ الشَّاشَةِ · Esc = تَوَقُّف · Alt = تَحْرِيرُ الْمَاوس</div>
+          <div>⌨️ Space = قَفْز · E = الْحِصَان · M / Tab = الْقَائِمَة · H = ارْجِعْ لِلْبَيْتِ · N = الصَّوْت · F = مِلْءُ الشَّاشَةِ · Esc = تَوَقُّف · Alt = تَحْرِيرُ الْمَاوس</div>
         </div>
         {tab === "album" && (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(104px, 1fr))", gap: 8 }}>
@@ -2839,17 +3106,12 @@ export default function App() {
               <button className="sw-btn" onClick={importCode} style={{ ...btn("#C9F0B0"), minHeight: 50, fontSize: 20 }}>⬇️ اسْتِعَادَةٌ</button>
             </div>
             {codeMsg !== "" && <div style={{ fontSize: 20, fontWeight: 800 }}>{codeMsg}</div>}
-            {!askReset ? (
-              <button className="sw-btn" onClick={() => setAskReset(true)} style={{ ...btn("#EEEEEE", "#555"), minHeight: 50, fontSize: 19, boxShadow: "none" }}>🗑️ مَسْحُ التَّقَدُّمِ</button>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
-                <div style={{ fontSize: 20, fontWeight: 800, lineHeight: 1.6 }}>هَلْ أَنْتَ مُتَأَكِّدٌ؟ سَتُمْسَحُ الْكَلِمَاتُ وَالْكُؤُوسُ</div>
-                <div style={{ display: "flex", gap: 10 }}>
-                  <button className="sw-btn" onClick={() => { const a = api(); if (a) a.reset(); setAskReset(false); }} style={{ ...btn("#FFC6D9"), minHeight: 52, fontSize: 20 }}>نَعَمْ، امْسَحْ</button>
-                  <button className="sw-btn" onClick={() => setAskReset(false)} style={{ ...btn("#E7E9FF"), minHeight: 52, fontSize: 20 }}>إِلْغَاءٌ</button>
-                </div>
-              </div>
-            )}
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}>
+              <button className="sw-btn" onClick={() => openGuard("cheat")} style={{ ...btn("#FFD23F"), minHeight: 52, fontSize: 20 }}>🔓 افْتَحِ الْكُلَّ (لِلْوَالِدَيْنِ)</button>
+              <button className="sw-btn" onClick={() => openGuard("reset")} style={{ ...btn("#EEEEEE", "#555"), minHeight: 52, fontSize: 19, boxShadow: "none" }}>🗑️ مَسْحُ التَّقَدُّمِ</button>
+            </div>
+            {parentMsg !== "" && <div style={{ fontSize: 20, fontWeight: 800, lineHeight: 1.6 }}>{parentMsg}</div>}
+            <div style={{ fontSize: 15, color: "#777" }}>⌨️ Ctrl + Shift + U = افْتَحِ الْكُلَّ</div>
           </div>
         )}
       </>,
@@ -2945,6 +3207,49 @@ export default function App() {
         </div>
       </div>
       {overlay}
+      {/* portal direction arrow (positioned by the engine every frame) */}
+      <div
+        ref={(el: HTMLDivElement | null) => {
+          const a = api();
+          if (a) a.setNavEl(el);
+        }}
+        aria-hidden="true"
+        style={{ position: "absolute", left: 0, top: 0, zIndex: 12, display: "none", pointerEvents: "none", flexDirection: "column", alignItems: "center", gap: 2 }}
+      >
+        <div style={{ fontSize: short ? 40 : 50, lineHeight: 1, filter: "drop-shadow(0 3px 3px rgba(0,0,0,0.35))" }}>⬆️</div>
+        <div style={{ background: "rgba(35,34,58,0.78)", color: "#fff", borderRadius: 14, padding: "2px 10px", fontSize: short ? 15 : 17, fontWeight: 800, whiteSpace: "nowrap" }} />
+      </div>
+      {guard !== "" && (
+        <div style={{ position: "absolute", inset: 0, zIndex: 60, background: "rgba(10,20,40,0.7)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onPointerDown={(e: PointerEvent<HTMLDivElement>) => e.stopPropagation()}>
+          <div style={{ ...card, padding: 20, textAlign: "center", maxWidth: 460 }}>
+            <div style={{ fontSize: 26, fontWeight: 900, lineHeight: 1.6 }}>⚙️ لِلْوَالِدَيْنِ فَقَطْ</div>
+            <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.7 }}>
+              {guard === "cheat" ? "لِفَتْحِ كُلِّ الْكَلِمَاتِ وَالْبَارْكُورِ وَالْمَلَابِسِ:" : "لِمَسْحِ كُلِّ التَّقَدُّمِ:"}
+            </div>
+            <div style={{ fontSize: 34, fontWeight: 900, margin: "6px 0" }}>١٢ + ٧ = ؟</div>
+            <input
+              autoFocus
+              inputMode="numeric"
+              value={guardAns}
+              aria-label="جواب السؤال"
+              onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                setGuardAns(e.target.value);
+                setGuardErr(false);
+              }}
+              onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                if (e.key === "Enter") guardOk();
+                if (e.key === "Escape") setGuard("");
+              }}
+              style={{ ...inputStyle, width: 140, textAlign: "center", fontSize: 28 }}
+            />
+            {guardErr && <div style={{ color: "#C62828", fontSize: 18, fontWeight: 800, marginTop: 6 }}>الْجَوَابُ غَيْرُ صَحِيحٍ، حَاوِلْ مَرَّةً أُخْرَى</div>}
+            <div style={{ display: "flex", gap: 10, justifyContent: "center", marginTop: 12 }}>
+              <button className="sw-btn" onClick={guardOk} style={{ ...btn(guard === "cheat" ? "#2EC27E" : "#FFC6D9"), minHeight: 52, fontSize: 20 }}>{guard === "cheat" ? "🔓 افْتَحِ الْكُلَّ" : "🗑️ امْسَحْ"}</button>
+              <button className="sw-btn" onClick={() => setGuard("")} style={{ ...btn("#E7E9FF"), minHeight: 52, fontSize: 20 }}>إِلْغَاءٌ</button>
+            </div>
+          </div>
+        </div>
+      )}
       {portrait && (
         <div style={{ position: "absolute", inset: 0, zIndex: 40, background: "rgba(10,20,40,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
           <div style={{ ...card, padding: 22, textAlign: "center" }}>

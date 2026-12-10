@@ -1217,7 +1217,7 @@ type Cb = { save: (s: Save) => void; hud: (h: Partial<Hud>) => void; overlay: (o
 type Api = {
   input: { jx: number; jy: number };
   jump: () => void;
-  cam: (dx: number) => void;
+  cam: (dx: number, dy?: number) => void;
   pause: (b: boolean) => void;
   audio: () => void;
   cont: () => void;
@@ -1414,6 +1414,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   let cy = 0;
   let cdist = 9;
   let cpitch = 0.42;
+  let pitchOff = 0;
   let bookOpen = 0;
   let perfMs = 0;
   let perfN = 0;
@@ -1966,7 +1967,7 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     let want: V3 = [px, py + (ride ? 2.2 : 1.4), pz];
     let wYaw = camYaw;
     let wDist = mode === "world" ? (ride ? 10 : 9) : 9.5;
-    let wPitch = mode === "world" ? 0.42 : 0.5;
+    let wPitch = (mode === "world" ? 0.42 : 0.5) + pitchOff;
     const framing = !!show && mode === "world";
     if (show && framing) {
       const it = ITEMS[show.i];
@@ -2097,9 +2098,24 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   };
   const kd = (e: KeyboardEvent) => {
     keys.add(e.code);
+    if (e.code === "Escape" && document.pointerLockElement) {
+      try {
+        document.exitPointerLock();
+      } catch (err) {
+        /* ignore */
+      }
+    }
     if (e.code === "Space") {
       jumpBuf = 0.15;
       e.preventDefault();
+    }
+    if (e.code === "KeyF" && !e.repeat) {
+      try {
+        if (document.fullscreenElement) void Promise.resolve(document.exitFullscreen()).catch(() => undefined);
+        else void Promise.resolve(document.documentElement.requestFullscreen()).catch(() => undefined);
+      } catch (err) {
+        /* fullscreen not available here */
+      }
     }
   };
   const ku = (e: KeyboardEvent) => {
@@ -2117,8 +2133,9 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     jump: () => {
       jumpBuf = 0.15;
     },
-    cam: (dx: number) => {
+    cam: (dx: number, dy = 0) => {
       camYaw -= dx * 0.008;
+      pitchOff = Math.max(-0.24, Math.min(0.55, pitchOff + dy * 0.004));
     },
     pause: (b: boolean) => {
       paused = b;
@@ -2235,6 +2252,7 @@ const CSS = `
 @keyframes swPop{0%{transform:scale(.4);opacity:0}70%{transform:scale(1.12);opacity:1}100%{transform:scale(1)}}
 @keyframes swFall{0%{transform:translateY(-30px) rotate(0)}100%{transform:translateY(110vh) rotate(720deg)}}
 @keyframes swBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+html,body,#root,#root *{-webkit-touch-callout:none}
 .sw-pop{animation:swPop .45s ease-out both}
 .sw-bob{animation:swBob 1.2s ease-in-out infinite}
 .sw-fall{position:absolute;top:-20px;border-radius:3px;animation:swFall linear infinite}
@@ -2276,6 +2294,11 @@ export default function App() {
   const [codeIn, setCodeIn] = useState("");
   const [codeMsg, setCodeMsg] = useState("");
   const [thumbs, setThumbs] = useState<string[]>([]);
+  const [desk, setDesk] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [lockFail, setLockFail] = useState(false);
+  const lockedRef = useRef(false);
+  const desktop = () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches && window.matchMedia("(hover: hover)").matches;
   useEffect(() => {
     if (ov.kind !== "menu" || thumbs.length > 0) return;
     const a = apiRef.current;
@@ -2301,6 +2324,102 @@ export default function App() {
     return () => {
       api.destroy();
       apiRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    setDesk(desktop());
+    const inField = (t: EventTarget | null) => t instanceof Element && !!t.closest("input, textarea");
+    const noMenu = (e: Event) => {
+      if (!inField(e.target)) e.preventDefault();
+    };
+    const noSelect = (e: Event) => {
+      if (!inField(e.target)) e.preventDefault();
+    };
+    const noDrag = (e: Event) => e.preventDefault();
+    const noMiddle = (e: MouseEvent) => {
+      if (e.button === 1) e.preventDefault(); // no autoscroll
+    };
+    const opts: AddEventListenerOptions = { capture: true };
+    document.addEventListener("contextmenu", noMenu, opts);
+    document.addEventListener("selectstart", noSelect, opts);
+    document.addEventListener("dragstart", noDrag, opts);
+    document.addEventListener("mousedown", noMiddle, opts);
+    document.addEventListener("auxclick", noMiddle, opts);
+    return () => {
+      document.removeEventListener("contextmenu", noMenu, opts);
+      document.removeEventListener("selectstart", noSelect, opts);
+      document.removeEventListener("dragstart", noDrag, opts);
+      document.removeEventListener("mousedown", noMiddle, opts);
+      document.removeEventListener("auxclick", noMiddle, opts);
+    };
+  }, []);
+  const isLocked = () => !!document.pointerLockElement && document.pointerLockElement === canvasRef.current;
+  const lockPtr = () => {
+    if (!desktop() || isLocked()) return;
+    const c = canvasRef.current;
+    if (!c || typeof c.requestPointerLock !== "function") {
+      setLockFail(true);
+      return;
+    }
+    const isPromise = (r: unknown): r is Promise<void> => !!r && typeof (r as Promise<void>).then === "function";
+    const plain = () => {
+      try {
+        const r = c.requestPointerLock() as unknown;
+        if (isPromise(r)) r.then(() => undefined, () => lockRejected());
+      } catch (err) {
+        lockRejected();
+      }
+    };
+    try {
+      const r = c.requestPointerLock({ unadjustedMovement: true } as PointerLockOptions) as unknown;
+      if (isPromise(r)) {
+        r.then(() => undefined, (err: unknown) => {
+          if (err instanceof DOMException && err.name === "NotSupportedError") plain();
+          else lockRejected();
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotSupportedError") plain();
+      else lockRejected();
+    }
+  };
+  const lockRejected = () => {
+    if (isLocked()) return;
+    setLockFail(true);
+  };
+  const unlockPtr = () => {
+    try {
+      if (document.pointerLockElement) document.exitPointerLock();
+    } catch (err) {
+      /* ignore */
+    }
+  };
+  useEffect(() => {
+    const onChange = () => {
+      const now = isLocked();
+      const was = lockedRef.current;
+      lockedRef.current = now;
+      setLocked(now);
+      if (now) {
+        setLockFail(false);
+      }
+      if (was && !now) {
+        const a = apiRef.current;
+        if (a) a.input.jx = a.input.jy = 0;
+        setOv((o) => (o.kind === "none" ? { kind: "menu", n: 0 } : o));
+      }
+    };
+
+    const onMove = (e: MouseEvent) => {
+      if (!lockedRef.current) return;
+      const a = apiRef.current;
+      if (a) a.cam(e.movementX, e.movementY);
+    };
+    document.addEventListener("pointerlockchange", onChange);
+    document.addEventListener("mousemove", onMove);
+    return () => {
+      document.removeEventListener("pointerlockchange", onChange);
+      document.removeEventListener("mousemove", onMove);
     };
   }, []);
   const portrait = view.h > view.w * 1.05 && !rotOk;
@@ -2362,6 +2481,18 @@ export default function App() {
     if (knobRef.current) knobRef.current.style.transform = "translate(0px,0px)";
   };
   const camDown = (e: PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) {
+      e.preventDefault();
+      return;
+    }
+    if (e.pointerType === "mouse" && desktop() && ov.kind === "none") {
+      if (lockedRef.current) {
+        const a = api();
+        if (a) a.jump();
+        return;
+      }
+      lockPtr(); // if the browser refuses (e.g. embedded frame), drag-to-look below still works
+    }
     if (camId.current >= 0) return;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -2372,7 +2503,7 @@ export default function App() {
     camX.current = e.clientX;
   };
   const camMove = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (e.pointerId !== camId.current) return;
+    if (lockedRef.current || e.pointerId !== camId.current) return;
     const a = api();
     if (a) a.cam(e.clientX - camX.current);
     camX.current = e.clientX;
@@ -2449,7 +2580,7 @@ export default function App() {
         <div style={{ fontSize: 40, fontWeight: 900, lineHeight: 1.6 }}>عَالَمُ الْأَحْرُفِ</div>
         <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.7 }}>اجْمَعِ الْحُرُوفَ بِالتَّرْتِيبِ، وَابْنِ جَزِيرَتَكَ! 🌴</div>
         <div style={{ fontSize: 18, lineHeight: 1.8, color: "#555" }}>🕹️ حَرِّكْ شَخْصِيَّتَكَ · ⬆️ اقْفِزْ · 👆 اسْحَبِ الشَّاشَةَ لِتُدِيرَ الْكَامِيرَا · 🌀 الْبَوَّابَاتُ = بَارْكُورُ الْحُرُوفِ</div>
-        <button className="sw-btn" style={{ ...btn("#2EC27E", "#08301C"), marginTop: 10, minHeight: 72, fontSize: 30 }} onClick={() => { const a = api(); if (a) a.audio(); setOv({ kind: "none", n: 0 }); }}>▶ الْعَبْ</button>
+        <button className="sw-btn" style={{ ...btn("#2EC27E", "#08301C"), marginTop: 10, minHeight: 72, fontSize: 30 }} onClick={() => { const a = api(); if (a) a.audio(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>▶ الْعَبْ</button>
       </>,
     );
   } else if (ov.kind === "celebrate") {
@@ -2465,7 +2596,7 @@ export default function App() {
               {hud.practice ? "أَحْسَنْتَ! 🌟" : "رَائِعٌ! صَارَ عِنْدَكَ " + wordText(w) + " 🎉"}
               {ov.n === 2 && !hud.practice && <div style={{ fontSize: 18 }}>اضْغَطْ زِرَّ 🐴 لِتَرْكَبَ الْحِصَانَ!</div>}
             </div>
-            <button className="sw-btn" style={btn("#2EC27E", "#08301C")} onClick={() => { const a = api(); if (a) a.cont(); setOv({ kind: "none", n: 0 }); }}>تَابِعْ ▶</button>
+            <button className="sw-btn" style={btn("#2EC27E", "#08301C")} onClick={() => { const a = api(); if (a) a.cont(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>تَابِعْ ▶</button>
           </div>
         </div>
       </>
@@ -2483,14 +2614,14 @@ export default function App() {
             <div style={{ fontSize: 20, lineHeight: 1.7 }}>اقْفِزْ عَلَى الْحَرْفِ الصَّحِيحِ مِنَ الْكَلِمَةِ ⬆️</div>
             <div style={{ fontSize: 20, lineHeight: 1.7 }}>الْجَائِزَةُ: {COSTUME[k]} {save.troph[k] ? "✅" : ""}</div>
             <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap", marginTop: 10 }}>
-              <button className="sw-btn" style={btn("#2EC27E", "#08301C")} onClick={() => { const a = api(); if (a) a.enterCourse(k); setOv({ kind: "none", n: 0 }); }}>هَيَّا! ▶</button>
-              <button className="sw-btn" style={btn("#E7E9FF")} onClick={() => { const a = api(); if (a) a.closePortal(); setOv({ kind: "none", n: 0 }); }}>لَيْسَ الْآنَ</button>
+              <button className="sw-btn" style={btn("#2EC27E", "#08301C")} onClick={() => { const a = api(); if (a) a.enterCourse(k); setOv({ kind: "none", n: 0 }); lockPtr(); }}>هَيَّا! ▶</button>
+              <button className="sw-btn" style={btn("#E7E9FF")} onClick={() => { const a = api(); if (a) a.closePortal(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>لَيْسَ الْآنَ</button>
             </div>
           </>
         ) : (
           <>
             <div style={{ fontSize: 22, lineHeight: 1.7 }}>🔒 أَنْهِ {COURSE_NAME[k - 1]} أَوَّلًا</div>
-            <button className="sw-btn" style={{ ...btn("#E7E9FF"), marginTop: 10 }} onClick={() => { const a = api(); if (a) a.closePortal(); setOv({ kind: "none", n: 0 }); }}>حَسَنًا</button>
+            <button className="sw-btn" style={{ ...btn("#E7E9FF"), marginTop: 10 }} onClick={() => { const a = api(); if (a) a.closePortal(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>حَسَنًا</button>
           </>
         )}
       </>,
@@ -2505,7 +2636,7 @@ export default function App() {
             <div style={{ fontSize: 34, fontWeight: 900, lineHeight: 1.6 }}>أَنْهَيْتَ {COURSE_NAME[ov.n]}!</div>
             <div style={{ fontSize: 24, fontWeight: 700, lineHeight: 1.7 }}>رَبِحْتَ: {COSTUME[ov.n]}</div>
             <div style={{ fontSize: 18, lineHeight: 1.7, color: "#555" }}>تَجِدُهَا فِي ☰ ← 👕 مَلَابِسِي</div>
-            <button className="sw-btn" style={{ ...btn("#2EC27E", "#08301C"), marginTop: 10 }} onClick={() => { const a = api(); if (a) a.exitCourse(); setOv({ kind: "none", n: 0 }); }}>رُجُوعٌ لِلْجَزِيرَةِ 🏝️</button>
+            <button className="sw-btn" style={{ ...btn("#2EC27E", "#08301C"), marginTop: 10 }} onClick={() => { const a = api(); if (a) a.exitCourse(); setOv({ kind: "none", n: 0 }); lockPtr(); }}>رُجُوعٌ لِلْجَزِيرَةِ 🏝️</button>
           </>,
         )}
       </>
@@ -2518,7 +2649,7 @@ export default function App() {
       <>
         <div style={{ fontSize: 28, fontWeight: 900, lineHeight: 1.6 }}>⏸️ اسْتِرَاحَةٌ</div>
         <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", margin: "6px 0 12px" }}>
-          <button className="sw-btn" onClick={() => setOv({ kind: "none", n: 0 })} style={{ ...btn("#2EC27E", "#08301C"), minHeight: 52, fontSize: 20, padding: "0 16px" }}>▶ تَابِعْ</button>
+          <button className="sw-btn" onClick={() => { setOv({ kind: "none", n: 0 }); lockPtr(); }} style={{ ...btn("#2EC27E", "#08301C"), minHeight: 52, fontSize: 20, padding: "0 16px" }}>▶ تَابِعْ</button>
           {tabBtn("album", "📚 أَلْبُومِي " + ar(doneN) + "/" + ar(N))}
           {tabBtn("cos", "👕 مَلَابِسِي")}
           {tabBtn("parent", "⚙️ لِلْوَالِدَيْنِ")}
@@ -2536,7 +2667,7 @@ export default function App() {
                     if (!save.done[i] || hud.mode !== "world") return;
                     const a = api();
                     if (a) a.look(i);
-                    setOv({ kind: "none", n: 0 });
+                    setOv({ kind: "none", n: 0 }); lockPtr();
                   }}
                   style={{ borderRadius: 16, padding: "4px", background: save.done[i] ? "#FFF4C2" : "#EEEEEE", border: "2px solid " + (save.done[i] ? "#FFC857" : "#DDDDDD"), fontFamily: "inherit", cursor: save.done[i] ? "pointer" : "default", color: INK, touchAction: "pan-y" }}
                 >
@@ -2612,10 +2743,15 @@ export default function App() {
           <div style={{ ...card, padding: 20, fontSize: 22, fontWeight: 700, textAlign: "center", lineHeight: 1.7 }}>هَذَا الْمُتَصَفِّحُ لَا يَدْعَمُ الرُّسُومَ ثُلَاثِيَّةَ الْأَبْعَادِ (WebGL) 😔</div>
         </div>
       )}
+      {desk && ov.kind === "none" && !locked && (
+        <div style={{ position: "absolute", left: "50%", bottom: 18, transform: "translateX(-50%)", zIndex: 20, pointerEvents: "none", background: "rgba(35,34,58,0.72)", color: "#fff", borderRadius: 18, padding: "8px 18px", fontSize: 20, fontWeight: 800, whiteSpace: "nowrap" }}>
+          {lockFail ? "🖱️ اسْحَبِ الْفَأْرَةَ لِتُدِيرَ الْكَامِيرَا" : "🖱️ اضْغَطْ لِلَّعِبِ — Esc لِلْخُرُوجِ"}
+        </div>
+      )}
       {/* HUD */}
       <div style={{ position: "absolute", inset: 0, pointerEvents: "none", zIndex: 10 }}>
         <div style={{ position: "absolute", top: 10, left: 10, display: "flex", gap: 8 }}>
-          <button className="sw-btn" aria-label="القائمة" onClick={() => { setTab("album"); setOv({ kind: "menu", n: 0 }); }} style={round(short ? 54 : 62, "#FFFFFF")}>☰</button>
+          <button className="sw-btn" aria-label="القائمة" onClick={() => { unlockPtr(); setTab("album"); setOv({ kind: "menu", n: 0 }); }} style={round(short ? 54 : 62, "#FFFFFF")}>☰</button>
           <button className="sw-btn" aria-label="الصوت" onClick={() => { const a = api(); if (a) { a.audio(); a.setMute(!save.mute); } }} style={round(short ? 54 : 62, "#FFFFFF")}>{save.mute ? "🔇" : "🔊"}</button>
           {hud.mode === "course" && (
             <button className="sw-btn" aria-label="رجوع للجزيرة" onClick={() => { const a = api(); if (a) a.exitCourse(); }} style={round(short ? 54 : 62, "#FFE08A")}>🏝️</button>

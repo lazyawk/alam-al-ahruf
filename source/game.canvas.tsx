@@ -3219,7 +3219,7 @@ export default function App() {
                 setGuardAns(e.target.value);
                 setGuardErr(false);
               }}
-              onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+              onKeyDown={(e) => {
                 if (e.key === "Enter") guardOk();
                 if (e.key === "Escape") setGuard("");
               }}

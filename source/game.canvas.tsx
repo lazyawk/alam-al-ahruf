@@ -1393,23 +1393,6 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
       512,
       128,
     );
-  const arrowT = () =>
-    getTex("navArrow", (c: CanvasRenderingContext2D) => {
-      c.fillStyle = "#FFD23F";
-      c.strokeStyle = "#7A4B00";
-      c.lineWidth = 8;
-      c.beginPath();
-      c.moveTo(64, 8);
-      c.lineTo(116, 70);
-      c.lineTo(86, 70);
-      c.lineTo(86, 120);
-      c.lineTo(42, 120);
-      c.lineTo(42, 70);
-      c.lineTo(12, 70);
-      c.closePath();
-      c.fill();
-      c.stroke();
-    });
   const labelT = (text: string, bg: string) =>
     getTex("l" + text + bg, (c: CanvasRenderingContext2D) => {
       c.fillStyle = bg;

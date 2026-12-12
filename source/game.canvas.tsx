@@ -1236,6 +1236,7 @@ type Api = {
   thumbs: () => string[];
   perf: () => { ms: number; calls: number; frames: number };
   setRun: (b: boolean) => void;
+  toggleRun: () => void;
   setJoyRun: (b: boolean) => void;
   dbg: () => { x: number; z: number; y: number; run: boolean; ride: boolean; mute: boolean; mode: string; show: { i: number; look: boolean; sent: boolean } | null; paused: boolean; camYaw: number; pitchOff: number; tgt: number[] };
   dbgComplete: () => void;
@@ -1426,12 +1427,11 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   let paused = true;
   let jumpBuf = 0;
   /* run / sprint */
-  let runToggle = false; // touch button or double-tap W
-  let wasMoving = false;
-  let joyRun = false; // joystick pushed past 90%
+  let runToggle = false; // latched by the run button or R; stays until pressed again
+  let joyRun = false; // joystick pushed past 90% (only while held)
+  let shiftHeld = false; // Shift = hold-to-run only
   let runOn = false;
   let runBtn = false;
-  let wTapT = -9;
   let dustT = 0;
   let dust: { x: number; y: number; z: number; vx: number; vz: number; life: number; max: number }[] = [];
   let inPortal = -1;
@@ -1669,10 +1669,9 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     const mag = Math.hypot(mx, mz);
     const base = mode === "world" && S.ride ? 8.5 : 5.5;
     const moving = mag > 0.08;
-    if (!moving && wasMoving) runToggle = false; // running stops when movement stops (a toggle pressed while standing stays armed)
-    wasMoving = moving;
-    const wantRun = moving && (runToggle || joyRun || keys.has("ShiftLeft") || keys.has("ShiftRight"));
-    const btnOn = runToggle || joyRun || keys.has("ShiftLeft") || keys.has("ShiftRight");
+    const shift = shiftHeld;
+    const wantRun = moving && (runToggle || joyRun || shift);
+    const btnOn = runToggle; // the highlight shows the latched toggle only
     if (wantRun !== runOn || btnOn !== runBtn) {
       runOn = wantRun;
       runBtn = btnOn;
@@ -2240,11 +2239,9 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   };
   const kd = (e: KeyboardEvent) => {
     keys.add(e.code);
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") shiftHeld = true;
+    else if (typeof e.getModifierState === "function" && !e.getModifierState("Shift")) shiftHeld = false;
     if (e.code === "AltLeft" || e.code === "AltRight") e.preventDefault();
-    if ((e.code === "KeyW" || e.code === "ArrowUp") && !e.repeat) {
-      if (t - wTapT < 0.32) runToggle = true; // double-tap W = run until movement stops
-      wTapT = t;
-    }
     if (e.code === "Escape" && document.pointerLockElement) {
       try {
         document.exitPointerLock();
@@ -2267,12 +2264,15 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
   };
   const ku = (e: KeyboardEvent) => {
     keys.delete(e.code);
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") shiftHeld = false;
+    else if (typeof e.getModifierState === "function" && !e.getModifierState("Shift")) shiftHeld = false;
   };
   const clearInput = () => {
     keys.clear();
     input.jx = 0;
     input.jy = 0;
     joyRun = false;
+    shiftHeld = false;
     jumpBuf = 0;
   };
   const blur = () => clearInput();
@@ -2424,10 +2424,14 @@ function createGame(canvas: HTMLCanvasElement, init: Save, cb: Cb): Api | null {
     setRun: (b: boolean) => {
       runToggle = b;
     },
+    toggleRun: () => {
+      runToggle = !runToggle;
+      pushHud();
+    },
     setJoyRun: (b: boolean) => {
       joyRun = b;
     },
-    dbg: () => ({ x: px, z: pz, y: py, run: runOn, ride: S.ride, mute: S.mute, mode, show: show ? { i: show.i, look: show.look, sent: show.sent } : null, paused, camYaw, pitchOff, tgt: [tgt[0], tgt[1], tgt[2]] }),
+    dbg: () => ({ x: px, z: pz, y: py, run: runOn, ride: S.ride, mute: S.mute, mode, show: show ? { i: show.i, look: show.look, sent: show.sent } : null, paused, camYaw, pitchOff, tgt: [tgt[0], tgt[1], tgt[2]], runToggle, shiftHeld, joyRun, runBtn }),
     dbgComplete: () => completeQuest(),
     resume: () => {
       endShow();
@@ -2744,7 +2748,7 @@ export default function App() {
         a.audio();
         a.setMute(!saveRef.current.mute);
       } else if (code === "KeyR") {
-        a.setRun(!hudRef.current.runBtn);
+        a.toggleRun();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -3024,7 +3028,7 @@ export default function App() {
         <div style={{ display: "flex", justifyContent: "center", margin: "0 0 10px" }}>
           <button className="sw-btn" aria-label="ارجع للبيت" onClick={() => { const a = api(); if (a) { a.goHome(); a.resume(); } setOv({ kind: "none", n: 0 }); lockPtr(); }} style={{ ...btn("#BDE7FF"), minHeight: 52, fontSize: 20, padding: "0 16px", position: "relative" }}>🏠 ارْجِعْ لِلْبَيْتِ{keyTag("H")}</button>
         </div>
-        <div style={{ fontSize: 17, lineHeight: 1.8, color: "#555", margin: "-4px 0 10px" }}>🏃 لِلرَّكْضِ: اضْغَطْ ⇧ Shift مَعَ الْحَرَكَةِ، أَوِ انْقُرْ W مَرَّتَيْنِ، أَوْ زِرَّ اُرْكُضْ 🏃
+        <div style={{ fontSize: 17, lineHeight: 1.8, color: "#555", margin: "-4px 0 10px" }}>🏃 لِلرَّكْضِ: اضْغَطْ ⇧ Shift مَعَ الْحَرَكَةِ، أَوِ اضْغَطْ R، أَوْ زِرَّ اُرْكُضْ 🏃
           <div>⌨️ Space = قَفْز · E = الْحِصَان · M / Tab = الْقَائِمَة · H = ارْجِعْ لِلْبَيْتِ · N = الصَّوْت · F = مِلْءُ الشَّاشَةِ · Esc = تَوَقُّف · Alt = تَحْرِيرُ الْمَاوس</div>
         </div>
         {tab === "album" && (
@@ -3180,7 +3184,7 @@ export default function App() {
             className="sw-btn"
             aria-label="اركض"
             aria-pressed={hud.runBtn}
-            onPointerDown={(e: PointerEvent<HTMLButtonElement>) => { e.preventDefault(); const a = api(); if (a) { a.audio(); a.setRun(!hud.runBtn); } }}
+            onPointerDown={(e: PointerEvent<HTMLButtonElement>) => { e.preventDefault(); const a = api(); if (a) { a.audio(); a.toggleRun(); } }}
             style={{ ...round(short ? 80 : 96, hud.runBtn ? "#FF9F1C" : "#FFFFFF"), position: "relative", flexDirection: "column", color: hud.runBtn ? "#4A2500" : INK, fontSize: short ? 18 : 22, boxShadow: hud.runBtn ? "0 0 0 6px rgba(255,159,28,0.45), 0 6px 14px rgba(0,0,0,0.25)" : undefined }}
           >
             {keyTag("Shift")}
